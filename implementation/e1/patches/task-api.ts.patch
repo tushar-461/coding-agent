@@ -1,0 +1,126 @@
+﻿diff --git a/cdk/src/constructs/task-api.ts b/cdk/src/constructs/task-api.ts
+index 06d401b8..8e9e488d 100644
+--- a/cdk/src/constructs/task-api.ts
++++ b/cdk/src/constructs/task-api.ts
+@@ -275,6 +275,12 @@ export interface TaskApiProps {
+    * exemption behind. @default every large-body webhook (legacy topology)
+    */
+   readonly largeBodyWebhookPaths?: readonly LargeBodyWebhookPath[];
++
++  /**
++   * Orchestration DAG table. When provided, enables ``POST /v1/orchestrations``
++   * so callers can submit dependency graphs without Linear/Jira tickets (E1).
++   */
++  readonly orchestrationTable?: dynamodb.ITable;
+ }
+ 
+ /**
+@@ -378,6 +384,7 @@ function signedWebhookXssAlarm(scope: Construct, webAcl: wafv2.CfnWebACL, paths:
+  * - GET    /tasks/{task_id}      → getTask (Cognito)
+  * - DELETE /tasks/{task_id}      → cancelTask (Cognito)
+  * - GET    /tasks/{task_id}/events → getTaskEvents (Cognito)
++ * - POST   /orchestrations       → createOrchestration (Cognito; when orchestrationTable set)
+  * - POST   /webhooks             → createWebhook (Cognito, or JWT/API-key when apiKeyTable set)
+  * - GET    /webhooks             → listWebhooks (Cognito, or JWT/API-key when apiKeyTable set)
+  * - DELETE /webhooks/{webhook_id} → deleteWebhook (Cognito, or JWT/API-key when apiKeyTable set)
+@@ -678,6 +685,32 @@ export class TaskApi extends Construct {
+     // orchestrator's (see the prop).
+     const maxConcurrentTasksPerUser = String(props.maxConcurrentTasksPerUser ?? 10);
+ 
++    // E1: declarative dependency graphs (same createTaskCore release path as
++    // Linear/Jira, but seeded from the request body via declarativeGraphSource).
++    let createOrchestrationFn: lambda.NodejsFunction | undefined;
++    if (props.orchestrationTable) {
++      const createOrchestrationEnv: Record<string, string> = {
++        ...createTaskEnv,
++        ORCHESTRATION_TABLE_NAME: props.orchestrationTable.tableName,
++        MAX_CONCURRENT_TASKS_PER_USER: maxConcurrentTasksPerUser,
++      };
++      if (props.userConcurrencyTable) {
++        createOrchestrationEnv.USER_CONCURRENCY_TABLE_NAME = props.userConcurrencyTable.tableName;
++      }
++      createOrchestrationFn = new lambda.NodejsFunction(this, 'CreateOrchestrationFn', {
++        entry: path.join(handlersDir, 'create-orchestration.ts'),
++        handler: 'handler',
++        runtime: Runtime.NODEJS_24_X,
++        architecture: Architecture.ARM_64,
++        environment: createOrchestrationEnv,
++        // createTaskCore screens child descriptions; keep the same bundle as create-task.
++        bundling: attachmentScreeningBundling,
++        memorySize: SCREENING_HANDLER_MEMORY_MB,
++        // Seed + N root releases can exceed the 15s create-task budget on a cold start.
++        timeout: Duration.seconds(29),
++      });
++    }
++
+     const getTaskFn = new lambda.NodejsFunction(this, 'GetTaskFn', {
+       entry: path.join(handlersDir, 'get-task.ts'),
+       handler: 'handler',
+@@ -768,6 +801,42 @@ export class TaskApi extends Construct {
+     props.taskEventsTable.grantReadWriteData(createTaskFn);
+     props.taskTable.grantReadWriteData(cancelTaskFn);
+     props.taskEventsTable.grantReadWriteData(cancelTaskFn);
++    if (createOrchestrationFn && props.orchestrationTable) {
++      props.taskTable.grantReadWriteData(createOrchestrationFn);
++      props.taskEventsTable.grantReadWriteData(createOrchestrationFn);
++      props.orchestrationTable.grantReadWriteData(createOrchestrationFn);
++      if (props.repoTable) {
++        props.repoTable.grantReadData(createOrchestrationFn);
++      }
++      if (props.budgetTable) {
++        props.budgetTable.grantReadData(createOrchestrationFn);
++      }
++      if (props.userConcurrencyTable) {
++        props.userConcurrencyTable.grantReadData(createOrchestrationFn);
++      }
++      if (props.orchestratorFunctionArn) {
++        createOrchestrationFn.addToRolePolicy(new iam.PolicyStatement({
++          actions: ['lambda:InvokeFunction'],
++          resources: [props.orchestratorFunctionArn],
++        }));
++      }
++      if (props.guardrailId) {
++        createOrchestrationFn.addToRolePolicy(new iam.PolicyStatement({
++          actions: ['bedrock:ApplyGuardrail'],
++          resources: [
++            Stack.of(this).formatArn({
++              service: 'bedrock',
++              resource: 'guardrail',
++              resourceName: props.guardrailId,
++            }),
++          ],
++        }));
++      }
++      if (props.attachmentsBucket) {
++        props.attachmentsBucket.grantPut(createOrchestrationFn);
++        props.attachmentsBucket.grantDelete(createOrchestrationFn);
++      }
++    }
+ 
+     if (stopSessionArn) {
+       cancelTaskFn.addToRolePolicy(new iam.PolicyStatement({
+@@ -920,6 +989,7 @@ export class TaskApi extends Construct {
+     // Collect all Lambda functions for cdk-nag suppressions
+     const allFunctions: lambda.NodejsFunction[] = [createTaskFn, getTaskFn, listTasksFn, cancelTaskFn, getTaskEventsFn, getTaskReplayFn];
+     if (confirmUploadsFn) allFunctions.push(confirmUploadsFn);
++    if (createOrchestrationFn) allFunctions.push(createOrchestrationFn);
+ 
+     // Every `LambdaIntegration` below passes `allowTestInvoke: false`, dropping the
+     // second `AWS::Lambda::Permission` per method that CDK emits by default for the
+@@ -934,6 +1004,16 @@ export class TaskApi extends Construct {
+     tasks.addMethod('POST', new apigw.LambdaIntegration(createTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
+     tasks.addMethod('GET', new apigw.LambdaIntegration(listTasksFn, { allowTestInvoke: false }), cognitoAuthOptions);
+ 
++    // --- API resource tree: /orchestrations (E1 declarative DAGs) ---
++    if (createOrchestrationFn) {
++      const orchestrations = this.api.root.addResource('orchestrations');
++      orchestrations.addMethod(
++        'POST',
++        new apigw.LambdaIntegration(createOrchestrationFn, { allowTestInvoke: false }),
++        cognitoAuthOptions,
++      );
++    }
++
+     const taskById = tasks.addResource('{task_id}');
+     taskById.addMethod('GET', new apigw.LambdaIntegration(getTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
+     taskById.addMethod('DELETE', new apigw.LambdaIntegration(cancelTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);

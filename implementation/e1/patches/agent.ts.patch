@@ -1,0 +1,14 @@
+﻿diff --git a/cdk/src/stacks/agent.ts b/cdk/src/stacks/agent.ts
+index 68fae9e4..d87b2bc8 100644
+--- a/cdk/src/stacks/agent.ts
++++ b/cdk/src/stacks/agent.ts
+@@ -686,6 +686,9 @@ export class AgentStack extends Stack {
+       userConcurrencyTable: userConcurrencyTable.table,
+       maxConcurrentTasksPerUser,
+       budgetTable: budgetTable.table,
++      // E1: Cognito ``POST /v1/orchestrations`` seeds OrchestrationTable DAGs
++      // without Linear/Jira tickets (declarativeGraphSource → releaseReadyChildren).
++      orchestrationTable: orchestrationTable.table,
+       // ADR-021: gives the cancel Lambda `lambda:TerminateMicrovm`, scoped to the
+       // platform MicroVM image, so cancelling a MicroVM-backed task stops compute
+       // immediately. Omitted when no image is configured — there can be no

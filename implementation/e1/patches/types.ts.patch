@@ -1,0 +1,75 @@
+﻿diff --git a/cdk/src/handlers/shared/types.ts b/cdk/src/handlers/shared/types.ts
+index b0d810d3..9bf6a2d5 100644
+--- a/cdk/src/handlers/shared/types.ts
++++ b/cdk/src/handlers/shared/types.ts
+@@ -898,6 +898,70 @@ export interface CreateTaskRequest {
+   readonly initial_approvals?: readonly ApprovalScope[];
+ }
+ 
++/**
++ * One node in a declarative dependency graph submitted via
++ * ``POST /v1/orchestrations`` (E1: run agents one after another without a
++ * Linear/Jira ticket). ``id`` values are opaque to the engine; ``depends_on``
++ * lists predecessor node ids that must reach terminal success before release.
++ */
++export interface CreateOrchestrationNode {
++  /** Stable node id within the graph (also used as the orchestration SK). */
++  readonly id: string;
++  /** Predecessor node ids that must succeed before this node may start. */
++  readonly depends_on?: readonly string[];
++  /** Human title used in task descriptions / responses. */
++  readonly title?: string;
++  /** Full task description for the coding agent. Required unless ``title`` is set. */
++  readonly task_description?: string;
++  /** Optional per-node workflow override; falls back to the request-level ref. */
++  readonly workflow_ref?: string;
++}
++
++/**
++ * Request body for ``POST /v1/orchestrations``.
++ *
++ * Seeds the existing OrchestrationTable DAG via ``declarativeGraphSource`` +
++ * ``discoverOrchestration``, then releases root children through
++ * ``releaseReadyChildren`` — the same executor Linear/Jira use.
++ */
++export interface CreateOrchestrationRequest {
++  /** Target repository (``owner/repo``). Must already be onboarded. */
++  readonly repo: string;
++  /**
++   * Caller-chosen key that makes the graph idempotent for this user.
++   * Combined with the user id into the parent ref hashed to ``orchestration_id``.
++   * May also be supplied as the ``Idempotency-Key`` header.
++   */
++  readonly orchestration_key?: string;
++  /** Optional shared context prepended to every child task description. */
++  readonly title?: string;
++  readonly description?: string;
++  /** Default workflow for nodes that omit ``workflow_ref``. */
++  readonly workflow_ref?: string;
++  /** Repo default branch for roots / diamond bases. Defaults to ``main``. */
++  readonly default_branch?: string;
++  /** Non-empty DAG nodes. Cycles / dangling edges are rejected before seed. */
++  readonly nodes: readonly CreateOrchestrationNode[];
++}
++
++/** One child as returned from ``POST /v1/orchestrations``. */
++export interface CreateOrchestrationNodeResult {
++  readonly id: string;
++  readonly depends_on: readonly string[];
++  readonly child_status: string;
++  readonly child_task_id?: string;
++  readonly child_branch_name?: string;
++}
++
++/** Response payload for ``POST /v1/orchestrations``. */
++export interface CreateOrchestrationResponse {
++  readonly orchestration_id: string;
++  readonly repo: string;
++  readonly already_existed: boolean;
++  readonly released_root_count: number;
++  readonly nodes: readonly CreateOrchestrationNodeResult[];
++}
++
+ /**
+  * Wire format — parsed from untrusted JSON. Validate before use.
+  */
